@@ -282,15 +282,22 @@ def genie_space_id():
 
 
 def genie_turn(message, conversation_id=None):
-    sid = genie_space_id(); to = timedelta(seconds=GENIE_TURN_TIMEOUT)
-    m = (W.genie.create_message_and_wait(sid, conversation_id, message, timeout=to) if conversation_id
-         else W.genie.start_conversation_and_wait(sid, message, timeout=to))
-    out = dict(conversation_id=m.conversation_id, text=None, sql=None, columns=[], rows=[])
+    sid = genie_space_id()
+    w = (W.genie.create_message(sid, conversation_id, message).result() if conversation_id else W.genie.start_conversation(sid, message).result())
+    cid, mid = w.conversation_id, w.message_id
+    deadline = time.time() + GENIE_TURN_TIMEOUT
+    while True:
+        m = W.genie.get_message(sid, cid, mid)
+        if m.status.value in ("COMPLETED", "FAILED", "CANCELLED"): break
+        if time.time() > deadline: raise TimeoutError("genie turn timed out")
+        time.sleep(2)
+    if m.status.value != "COMPLETED": raise RuntimeError(f"genie {m.status.value}: {(m.error.error if m.error else '')[:400]}")
+    out = dict(conversation_id=cid, text=None, sql=None, columns=[], rows=[])
     for a in m.attachments or []:
         if a.text and a.text.content: out["text"] = a.text.content
         if a.query:
             out["sql"] = a.query.query or ""
-            sr = W.genie.get_message_attachment_query_result(sid, m.conversation_id, m.message_id, a.attachment_id).statement_response
+            sr = W.genie.get_message_attachment_query_result(sid, cid, mid, a.attachment_id).statement_response
             if sr and sr.manifest and sr.manifest.schema:
                 out["columns"] = [c.name for c in sr.manifest.schema.columns]
                 out["rows"] = (sr.result.data_array if sr.result and sr.result.data_array else [])[:50]
