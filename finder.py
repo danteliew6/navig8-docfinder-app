@@ -60,8 +60,9 @@ def param_defs():
     return _ttl("pdefs", load)
 
 def title_of(desc):
-    head = desc.split(":")[0]
-    return head if len(head) <= 70 else desc[:67] + "..."
+    t = re.split(r"[:.]| with | including | for a | for the ", desc, maxsplit=1)[0].strip()
+    t = t if 6 <= len(t) <= 60 else desc[:60].rsplit(" ", 1)[0]
+    return t[0].upper() + t[1:]
 
 
 # ---------------- retrieval ----------------
@@ -72,32 +73,57 @@ def search(query, k=5):
 
 
 # ---------------- LLM: select links + extract parameter values/hints ----------------
-PLAN_SYSTEM = """You help users find internal portal links. You receive: the conversation so far, the current user message, known parameter values, candidate links (each with the parameters its URL needs) and parameter definitions.
+PLAN_SYSTEM = """You are the brain of Navig8's internal portal assistant. You receive: recent conversation, the current user message, known parameter values, candidate portal links (each with the URL parameters it needs; some flagged previous/pending) and parameter definitions.
 Return JSON only:
-{"link_ids": ["..."], "params": {"<paramName>": {"value": <string|null>, "hint": <string|null>}}}
-Rules:
-- link_ids: only links that genuinely answer the request, best first (usually 1-3). Links marked pending were waiting for a missing value from the previous turn: if the user is just supplying that value, choose them. If nothing fits, return [].
-- For each parameter needed by the chosen links:
-  * value = an identifier the user literally typed for that parameter (e.g. "the id is 123" -> "123"). Copy it exactly. Never invent or transform values.
-  * hint = how to look the value up when no literal identifier is given: a name or IMO number for a vessel ("Nordic Dawn"), or a description for others ("latest", "the one that loaded at Fujairah in November").
-  * keep hints SHORT. If no specific one is described (or the user says current/latest/most recent/last), use exactly the single word "latest" for parameters that identify an event/record (e.g. a voyage); for a vessel with no name given use null.
-  * both null (JSON null, never a sentence explaining that it is missing) if the user said nothing about it in this message (known values from earlier turns are kept automatically).
-- Also extract parameters listed in parameter_definitions that a chosen link does not itself need (they are used to look up the ones it does).
+{"intent": "find_link" | "data_question" | "other",
+ "link_ids": ["..."],
+ "params": {"<paramName>": {"value": <string|null>, "hint": <string|null>}},
+ "data_question": <string|null>, "reply": <string|null>}
+INTENT
+- find_link: the user wants a portal page/document/link.
+- data_question: the user asks a factual question about vessel or voyage DATA (e.g. "what other vessel ids are there", "which vessels loaded at Fujairah", "how many voyages does V0006 have"). Set data_question to a self-contained rewrite (use known values from context; say "show at most 10 rows" unless they asked for all).
+- other: greetings, thanks, or out-of-scope. Set reply to a short helpful answer that mentions what you can do (find portal links for vessels/voyages; look up vessel and voyage ids).
+FOLLOW-UPS: short messages like "what about vessel 200", "and for Gulf Star", "same for the next one" mean: keep the links flagged previous and change only the parameter the user mentions. Do NOT switch to a different link just because the new message is short.
+LINKS
+- link_ids: only links that genuinely answer the request, best first (usually 1-3). Links flagged pending were waiting for a missing value: if the user is just supplying it, choose them. Otherwise [].
+PARAMETERS (for every parameter needed by the chosen links, plus parent parameters listed in parameter_definitions that are used to look them up)
+- value = an identifier the user literally typed AS THAT PARAMETER'S ID (e.g. "the id is 123", "vessel id V0006", "voyage VOY-2026-0017"). Copy it exactly. Never invent or transform values.
+- An IMO number is NOT a vesselId: "imo 111" or "IMO 9402818" goes in hint as "IMO 111" (value null). Likewise a vessel name goes in hint.
+- hint = short description to look the value up: a vessel name / "IMO 9402818", or for records "latest" (use exactly this word for current/latest/most recent/last or when no specific one is described) or a short description ("loading at Fujairah in November"). Vessel with nothing said: null.
+- both null (JSON null, never a sentence explaining it is missing) if the user said nothing about it in this message (known values from earlier turns are kept automatically).
 - If the user picks one of choices_offered_last_turn ("the first one", "the Gulf Star"), set value to that choice's exact value.
 - If the user names a different vessel or id than the known one, extract the new one."""
 
-def plan(message, history, context, candidates, pending, choices):
+def plan(message, history, context, candidates, pending, choices, previous):
     defs = param_defs()
     need = topo(sorted({p for c in candidates for p in c["parameters"]}))   # includes parents (e.g. vesselId for a voyageId lookup)
     payload = {"conversation_so_far": history[-4:], "current_message": message, "known_parameter_values": context, "choices_offered_last_turn": choices,
-               "candidate_links": [dict(link_id=c["link_id"], description=c["description"], parameters=c["parameters"], pending=c["link_id"] in pending) for c in candidates],
+               "candidate_links": [dict(link_id=c["link_id"], description=c["description"], parameters=c["parameters"],
+                                        flag=("pending" if c["link_id"] in pending else "previous" if c["link_id"] in previous else None)) for c in candidates],
                "parameter_definitions": {p: (defs[p]["description"] if p in defs else "") for p in need}}
-    r = W.serving_endpoints.query(name=LLM, max_tokens=500, messages=[ChatMessage(role=ChatMessageRole.SYSTEM, content=PLAN_SYSTEM),
+    r = W.serving_endpoints.query(name=LLM, max_tokens=600, messages=[ChatMessage(role=ChatMessageRole.SYSTEM, content=PLAN_SYSTEM),
                                                                        ChatMessage(role=ChatMessageRole.USER, content=json.dumps(payload))])
     txt = r.choices[0].message.content
     if isinstance(txt, list): txt = " ".join(b.get("text", "") for b in txt if isinstance(b, dict) and b.get("type") == "text")
-    d = json.loads(re.search(r"\{.*\}", txt, re.S).group(0))
-    return d.get("link_ids", []), d.get("params", {})
+    return json.loads(re.search(r"\{.*\}", txt, re.S).group(0))
+
+
+def genie_ask(question):
+    """Free-form data question over the vessel/voyage Genie space -> dict(text, columns, rows)."""
+    sid = next((d["genie_space_id"] for d in param_defs().values() if d["genie_space_id"]), None)
+    if not sid: return dict(text="I can't answer data questions yet (no Genie space configured).", columns=[], rows=[])
+    m = W.genie.start_conversation_and_wait(sid, question, timeout=timedelta(seconds=GENIE_TIMEOUT))
+    out = dict(text="", columns=[], rows=[], sql=None)
+    for a in m.attachments or []:
+        if a.text and a.text.content: out["text"] = a.text.content
+        if a.query:
+            out["sql"] = a.query.query
+            res = W.genie.get_message_attachment_query_result(sid, m.conversation_id, m.message_id, a.attachment_id)
+            sr = res.statement_response
+            if sr and sr.manifest and sr.manifest.schema:
+                out["columns"] = [c.name for c in sr.manifest.schema.columns]
+                out["rows"] = (sr.result.data_array if sr.result and sr.result.data_array else [])[:15]
+    return out
 
 
 # ---------------- deterministic parameter resolution ----------------
@@ -144,6 +170,8 @@ def resolve_param(name, ext, context, resolved, text_blob):
         if len(rows) == 1: return dict(value=rows[0][0], label=rows[0][1], source="lookup", verified=True)
         if len(rows) > 1: return dict(candidates=[dict(value=r[0], label=r[1]) for r in rows[:6]])
     # 4) Genie fallback for qualified / descriptive hints
+    if h and re.fullmatch(r"(?i)(imo\s*[:#]?\s*)?[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*", h):
+        return dict(missing=f"no {name} found for \"{h}\" in the master data — please check the number")   # identifiers must match exactly; never fuzzy-match via Genie
     if pd["genie_space_id"] and h and pd["genie_question"]:
         vals = {**{k: v["value"] for k, v in resolved.items()}, "hint": h}
         q = re.sub(r"\{(\w+)\}", lambda m: str(vals.get(m.group(1), m.group(0))), pd["genie_question"])
@@ -174,17 +202,26 @@ def topo(names):
     return out
 
 
+HELP = "I can find portal links for a vessel or voyage (e.g. \"crew list for Gulf Star\", \"voyage details for V0006\") and look up vessel/voyage ids (e.g. \"which vessels loaded at Fujairah?\")."
+
 # ---------------- main entry ----------------
-def find(message, history=None, context=None, pending=None, choices=None):
-    history, context, pending, choices = history or [], dict(context or {}), pending or [], choices or {}
+def find(message, history=None, context=None, pending=None, choices=None, last_links=None):
+    history, context, pending, choices, last_links = history or [], dict(context or {}), pending or [], choices or {}, last_links or []
     L = links()
-    ids = list(dict.fromkeys([i for i in pending if i in L] + search(message)))
+    ids = list(dict.fromkeys([i for i in pending + last_links if i in L] + search(message)))
     cands = [L[i] for i in ids if i in L]
     try:
-        chosen, ext = plan(message, history, context, cands, pending, choices)
-    except Exception:
-        chosen, ext = [i for i in ids[:2]], {}
-    chosen = [i for i in chosen if i in L]
+        d = plan(message, history, context, cands, pending, choices, last_links)
+    except Exception as e:
+        print("plan failed", repr(e)[:200]); d = {"intent": "find_link", "link_ids": ids[:2], "params": {}}
+    keep = dict(context=context, pending=pending, choices={}, last_links=last_links)
+    if d.get("intent") == "other" or d.get("intent") == "data_question" and not d.get("data_question"):
+        return dict(answer=d.get("reply") or HELP, results=[], **keep)
+    if d.get("intent") == "data_question":
+        try: data = genie_ask(d["data_question"])
+        except Exception as e: data = dict(text=f"Genie couldn't answer that ({type(e).__name__}).", columns=[], rows=[])
+        return dict(answer=(f"Here are the results ({len(data['rows'])} row{'s' if len(data['rows']) != 1 else ''} shown)." if data["rows"] else data["text"] or "No matching data."), results=[], data=data, **keep)
+    chosen, ext = [i for i in d.get("link_ids", []) if i in L], d.get("params", {})
     blob = " ".join(history[-4:] + [message] + [c["value"] for cs in choices.values() for c in cs])
     need = topo([p for i in chosen for p in L[i]["parameters"]])
     resolved, issues = {}, {}
@@ -211,7 +248,7 @@ def find(message, history=None, context=None, pending=None, choices=None):
                                           **({"candidates": issues[p]["candidates"]} if p in issues and "candidates" in issues[p] else {}),
                                           **({"missing": issues[p]["missing"]} if p in issues and "missing" in issues[p] else {})) for p in l["parameters"]]))
     offered = {p: i["candidates"] for p, i in issues.items() if "candidates" in i}
-    return dict(answer=answer_text(results), results=results, context=new_ctx, pending=wait, choices=offered)
+    return dict(answer=answer_text(results), results=results, context=new_ctx, pending=wait, choices=offered, last_links=chosen)
 
 
 def answer_text(results):

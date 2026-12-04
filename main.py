@@ -11,11 +11,12 @@ class Chat(BaseModel):
     history: list[str] = []       # earlier user messages
     context: dict[str, str] = {}  # parameter values resolved so far, e.g. {"vesselId": "V0006"}
     pending: list[str] = []       # link_ids still waiting for input
+    last_links: list[str] = []    # links shown in the previous turn (for follow-ups like 'what about vessel 200')
     choices: dict[str, list[dict]] = {}   # candidates offered last turn, per parameter
 
 @app.post("/api/chat")
 def chat(c: Chat):
-    return finder.find(c.message, c.history, c.context, c.pending, c.choices)
+    return finder.find(c.message, c.history, c.context, c.pending, c.choices, c.last_links)
 
 @app.get("/health")
 def health(): return {"ok": True}
