@@ -3,7 +3,7 @@ env:
   - name: DOCFINDER_SCHEMA
     value: dante_classic_stable_catalog.navig8_docfinder
   - name: DOCFINDER_INDEX
-    value: dante_classic_stable_catalog.navig8_docfinder.doc_links_idx
+    value: dante_classic_stable_catalog.navig8_docfinder.navigation_links_idx
   - name: DOCFINDER_LLM
     value: databricks-claude-haiku-5-5
   - name: DOCFINDER_QUERY_TYPE

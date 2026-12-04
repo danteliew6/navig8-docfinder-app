@@ -8,16 +8,17 @@ app = FastAPI(title="Navig8 Document Finder")
 
 class Chat(BaseModel):
     message: str
-    vessel_id: str | None = None
+    history: list[str] = []       # earlier user messages
+    context: dict[str, str] = {}  # parameter values resolved so far, e.g. {"vesselId": "V0006"}
+    pending: list[str] = []       # link_ids still waiting for input
+    choices: dict[str, list[dict]] = {}   # candidates offered last turn, per parameter
 
 @app.post("/api/chat")
 def chat(c: Chat):
-    found = finder.find(c.message, c.vessel_id)
-    answer, results = finder.compose(c.message, found)
-    return {**found, "answer": answer, "results": results}
+    return finder.find(c.message, c.history, c.context, c.pending, c.choices)
 
-@app.get("/api/vessels")
-def vessels(): return finder.vessels()
+@app.get("/health")
+def health(): return {"ok": True}
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
