@@ -1,0 +1,32 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Navig8 Document Finder</title>
+<style>
+body{font-family:-apple-system,Segoe UI,sans-serif;background:#f4f6f9;margin:0;color:#14213d}
+header{background:#0b2545;color:#fff;padding:14px 24px;font-size:18px;font-weight:600}
+#wrap{max-width:820px;margin:0 auto;padding:16px}
+#log{min-height:50vh}
+.msg{margin:10px 0;padding:10px 14px;border-radius:10px;max-width:92%}
+.u{background:#0b2545;color:#fff;margin-left:auto;width:fit-content}
+.a{background:#fff;box-shadow:0 1px 3px #0002}
+.card{border:1px solid #dde3ec;border-radius:8px;padding:8px 12px;margin:8px 0;background:#fafcff}
+.card a{font-weight:600;color:#1363df;text-decoration:none}.card small{color:#5b6b82;display:block}
+.tag{font-size:11px;background:#e3ecfb;border-radius:10px;padding:2px 8px;margin-left:6px;color:#2b4a85}
+.warn{color:#9a5b00}
+form{display:flex;gap:8px;position:sticky;bottom:0;background:#f4f6f9;padding:10px 0}
+input{flex:1;padding:12px;border:1px solid #c5cfdd;border-radius:8px;font-size:15px}
+button{padding:0 20px;background:#1363df;color:#fff;border:0;border-radius:8px;font-size:15px;cursor:pointer}
+#ctx{font-size:13px;color:#5b6b82;margin-bottom:6px}
+</style></head><body><header>⚓ Navig8 Document Finder</header><div id="wrap">
+<div id="ctx">Try: “PSC inspection history for Gulf Star”, “when is the next special survey due”, “how do I raise a PO”</div>
+<div id="log"></div>
+<form id="f"><input id="q" placeholder="Ask for a document, e.g. crew list for IMO 9400123…" autofocus><button>Find</button></form></div>
+<script>
+let vessel=null;const log=document.getElementById('log');
+function add(c,h){const d=document.createElement('div');d.className='msg '+c;d.innerHTML=h;log.appendChild(d);d.scrollIntoView()}
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+f.onsubmit=async e=>{e.preventDefault();const m=q.value.trim();if(!m)return;q.value='';add('u',esc(m));
+ const r=await (await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,vessel_id:vessel&&vessel.vessel_id})})).json();
+ if(r.vessel){vessel=r.vessel;ctx.innerHTML='Vessel in context: <b>'+esc(vessel.name)+'</b> (IMO '+vessel.imo+') · <a href="#" onclick="vessel=null;ctx.textContent=\'Vessel cleared\';return false">clear</a>'}
+ let h='<div>'+esc(r.answer)+'</div>';
+ r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— needs a vessel</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'')+'</div>'});
+ add('a',h)}
+</script></body></html>
