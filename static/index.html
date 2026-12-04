@@ -17,21 +17,21 @@ button{padding:0 20px;background:#1363df;color:#fff;border:0;border-radius:8px;f
 #ctx{font-size:13px;color:#5b6b82;margin-bottom:6px}
 .pick{padding:4px 10px;margin:4px 4px 0 0;font-size:12px;background:#e3ecfb;color:#1363df;border:1px solid #b9cdf3}table{border-collapse:collapse;margin-top:8px;font-size:13px}th,td{border:1px solid #dde3ec;padding:3px 8px;text-align:left}th{background:#eef3fb}</style></head><body><header>⚓ Navig8 Document Finder</header><div id="wrap">
 <div id="ctx">Try: “what's my current vessel information, the id is 123”, “PSC history for Gulf Star”, “cargo documents for Nordic Dawn's latest voyage”</div>
-<div id="log"></div>
+<div style="font-size:12px;color:#5b6b82">Engine: <select id="mode" onchange="st.mode=this.value;st.conversation_id=null;st.history=[]"><option value="">Genie (default)</option><option value="pipeline">Pipeline (search + planner)</option></select></div><div id="log"></div>
 <form id="f"><input id="q" placeholder="Ask for a document, e.g. crew list for IMO 9400123…" autofocus><button>Find</button></form></div>
 <script>
-let st={history:[],context:{},pending:[],choices:{},last_links:[]};const log=document.getElementById('log');
+let st={history:[],context:{},pending:[],choices:{},last_links:[],conversation_id:null,mode:null};const log=document.getElementById('log');
 function add(c,h){const d=document.createElement('div');d.className='msg '+c;d.innerHTML=h;log.appendChild(d);d.scrollIntoView();return d}
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const SRC={user:'you gave',context:'from chat',lookup:'looked up',genie:'via Genie'};
 async function send(m){add('u',esc(m));const w=add('a','<i>Searching…</i>');
- const r=await (await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,history:st.history.slice(-6),context:st.context,pending:st.pending,choices:st.choices,last_links:st.last_links})})).json();
- st.history.push(m);st.context=r.context;st.pending=r.pending;st.choices=r.choices||{};st.last_links=r.last_links||[];
+ const r=await (await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,history:st.history.slice(-6),context:st.context,pending:st.pending,choices:st.choices,last_links:st.last_links,conversation_id:st.conversation_id,mode:st.mode})})).json();
+ st.history.push(m);st.context=r.context;st.pending=r.pending;st.choices=r.choices||{};st.last_links=r.last_links||[];st.conversation_id=r.conversation_id||null;
  ctx.innerHTML=Object.keys(st.context).length?'Context: '+Object.entries(st.context).map(([k,v])=>'<span class="tag">'+esc(k)+'='+esc(v)+'</span>').join(' ')+' · <a href="#" onclick="st.context={};ctx.textContent=\'Context cleared\';return false">clear</a>':'';
  let h='<div style="white-space:pre-line">'+esc(r.answer)+'</div>';
- r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— '+(x.status==='ambiguous'?'pick one':'needs input')+'</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'');
+ r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— '+(x.status==='ambiguous'?'pick one':'needs input')+'</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'')+(x.note?'<small class="warn">'+esc(x.note)+'</small>':'');
   x.parameters.forEach(p=>{if(p.value)h+='<small>'+esc(p.name)+' = <b>'+esc(p.value)+'</b>'+(p.label?' ('+esc(p.label)+')':'')+' · '+(SRC[p.source]||'')+(p.verified===false?' · <span class="warn">not in master data</span>':'')+'</small>';
-   (p.candidates||[]).forEach(c=>{h+='<button class="pick" onclick="send(\'the '+p.name+' is '+esc(c.value)+'\')">'+esc(c.label||c.value)+'</button> '})});
+   (p.candidates||[]).forEach(c=>{h+='<button class="pick" onclick="send(\'use '+(p.name==='vesselId'?'vessel ':p.name+' ')+esc(c.value)+'\')">'+esc(c.label||c.value)+'</button> '})});
   h+='</div>'});
  if(r.data&&r.data.columns.length){h+='<table><tr>'+r.data.columns.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr>'+r.data.rows.map(x=>'<tr>'+x.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</table><small>Answered by Genie over vessels & voyages</small>'}
  w.innerHTML=h}

@@ -60,7 +60,7 @@ def param_defs():
     return _ttl("pdefs", load)
 
 def title_of(desc):
-    t = re.split(r"[:.]| with | including | for a | for the ", desc, maxsplit=1)[0].strip()
+    t = re.split(r":|\. |, | with | including | for a | for the | per ", desc, maxsplit=1)[0].strip()
     t = t if 6 <= len(t) <= 60 else desc[:60].rsplit(" ", 1)[0]
     return t[0].upper() + t[1:]
 
@@ -266,3 +266,92 @@ def answer_text(results):
         if ver is False: txt += " — ⚠ not found in the master data, please double-check"
         parts.append(txt)
     return "\n".join(parts) if parts else "Here are the closest links."
+
+
+# =====================================================================================
+# Genie-native mode: ONE Genie conversation does intent, vessel/voyage lookup, search (find_links UC function) and data questions.
+# Conversation history lives in Genie (conversation_id). The app only renders results; URLs are accepted only from find_links output.
+# =====================================================================================
+MODE = os.environ.get("DOCFINDER_MODE", "genie")
+GENIE_TURN_TIMEOUT = int(os.environ.get("DOCFINDER_GENIE_TURN_TIMEOUT_S", "120"))
+REL_WINDOW, MAX_LINKS = 0.06, 3
+
+
+def genie_space_id():
+    return os.environ.get("DOCFINDER_GENIE_SPACE") or next((d["genie_space_id"] for d in param_defs().values() if d["genie_space_id"]), None)
+
+
+def genie_turn(message, conversation_id=None):
+    sid = genie_space_id(); to = timedelta(seconds=GENIE_TURN_TIMEOUT)
+    m = (W.genie.create_message_and_wait(sid, conversation_id, message, timeout=to) if conversation_id
+         else W.genie.start_conversation_and_wait(sid, message, timeout=to))
+    out = dict(conversation_id=m.conversation_id, text=None, sql=None, columns=[], rows=[])
+    for a in m.attachments or []:
+        if a.text and a.text.content: out["text"] = a.text.content
+        if a.query:
+            out["sql"] = a.query.query or ""
+            sr = W.genie.get_message_attachment_query_result(sid, m.conversation_id, m.message_id, a.attachment_id).statement_response
+            if sr and sr.manifest and sr.manifest.schema:
+                out["columns"] = [c.name for c in sr.manifest.schema.columns]
+                out["rows"] = (sr.result.data_array if sr.result and sr.result.data_array else [])[:50]
+    return out
+
+
+REFUSAL = re.compile(r"can.?t answer|cannot answer|not available|unavailable|don.?t have|do not have|isn.?t available|no function", re.I)
+
+def genie_find(message, conversation_id=None):
+    g = genie_turn(message, conversation_id)
+    if not g["sql"] and not g["rows"] and REFUSAL.search(g["text"] or ""):      # long threads occasionally make Genie "forget" its function: nudge once
+        g = genie_turn(f"{message}\n\n(This is a request for a portal link or process: call the find_links function and return its rows.)", g["conversation_id"])
+        if not g["sql"] and REFUSAL.search(g["text"] or ""): raise RuntimeError("genie refused twice")   # -> pipeline fallback in handle()
+    base = dict(conversation_id=g["conversation_id"], mode="genie", context={}, pending=[], choices={}, last_links=[])
+    cols, rows = g["columns"], [dict(zip(g["columns"], r)) for r in g["rows"]]
+    trusted = bool(g["sql"]) and "find_links" in g["sql"].lower() and {"link_id", "url", "status"} <= set(cols)   # URLs only from the registered function
+    if not trusted:
+        if rows:
+            return dict(answer=f"Here are the results ({min(len(rows), 15)} row{'s' if len(rows) != 1 else ''} shown).", results=[],
+                        data=dict(columns=cols, rows=g["rows"][:15], text=None), **base)
+        return dict(answer=g["text"] or "I couldn't find anything for that.", results=[], **base)
+    by_link, order = {}, []
+    for r in rows:
+        if r["link_id"] not in by_link: by_link[r["link_id"]] = []; order.append(r["link_id"])
+        by_link[r["link_id"]].append(r)
+    rel = lambda lid: float(by_link[lid][0].get("relevance") or 0)
+    top = max((rel(l) for l in order), default=0)
+    keep = [l for l in order if rel(l) >= top - REL_WINDOW][:MAX_LINKS]
+    results, ctx = [], {}
+    for lid in keep:
+        rs = by_link[lid]; first = rs[0]; vessels = {r["vessel_id"]: r["vessel_name"] for r in rs if r.get("vessel_id")}
+        params = []
+        if len(vessels) > 1:
+            status, url = "ambiguous", None
+            params.append(dict(name="vesselId", candidates=[dict(value=v, label=n or v) for v, n in list(vessels.items())[:6]]))
+        else:
+            status = "ready" if first["status"] == "ready" else "needs_input"; url = first["url"] if status == "ready" else None
+            if first.get("vessel_id"):
+                params.append(dict(name="vesselId", value=first["vessel_id"], label=first.get("vessel_name"), source="genie", verified=False if "not found" in (first.get("note") or "") else True))
+                ctx["vesselId"] = first["vessel_id"]
+            if first.get("voyage_id_used"):
+                params.append(dict(name="voyageId", value=first["voyage_id_used"], source="genie", verified=True)); ctx["voyageId"] = first["voyage_id_used"]
+            if status == "needs_input": params.append(dict(name="vesselId", missing=first["status"].replace("needs_input: ", "")))
+        results.append(dict(link_id=lid, title=title_of(first["description"]), description=first["description"], category=first["category"],
+                            url=url, status=status, parameters=params, note=first.get("note") or None))
+    base.update(context=ctx, last_links=keep, pending=[r["link_id"] for r in results if r["status"] != "ready"])
+    ready = [r for r in results if r["status"] == "ready"]
+    parts = []
+    if ready: parts.append(f"Best match: {ready[0]['title']}." + (" Related links below." if len(ready) > 1 else ""))
+    for r in results:
+        if r["status"] == "ambiguous": parts.append("Several vessels match — which one did you mean? Pick one below."); break
+        if r["status"] == "needs_input": parts.append(f"For \"{r['title']}\": {r['parameters'][-1].get('missing', 'more input needed')}."); break
+    for r in ready[:1]:
+        for n in [r["note"]] if r.get("note") else []: parts.append(f"Note: {n}")
+    return dict(answer="\n".join(parts) or "Here are the closest links.", results=results, **base)
+
+
+def handle(message, history=None, context=None, pending=None, choices=None, last_links=None, conversation_id=None, mode=None):
+    if (mode or MODE) == "genie":
+        try: return genie_find(message, conversation_id)
+        except Exception as e:
+            print("genie mode failed, falling back:", repr(e)[:300])
+            r = find(message, history, context, pending, choices, last_links); r["mode"] = "pipeline-fallback"; r["conversation_id"] = None; return r
+    r = find(message, history, context, pending, choices, last_links); r["mode"] = "pipeline"; r["conversation_id"] = conversation_id; return r
