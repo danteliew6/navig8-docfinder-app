@@ -283,7 +283,7 @@ def genie_space_id():
 
 def genie_turn(message, conversation_id=None):
     sid = genie_space_id()
-    w = (W.genie.create_message(sid, conversation_id, message).result() if conversation_id else W.genie.start_conversation(sid, message).result())
+    w = (W.genie.create_message(sid, conversation_id, message).response if conversation_id else W.genie.start_conversation(sid, message).response)
     cid, mid = w.conversation_id, w.message_id
     deadline = time.time() + GENIE_TURN_TIMEOUT
     while True:
