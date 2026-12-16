@@ -16,7 +16,7 @@ input{flex:1;padding:12px;border:1px solid #c5cfdd;border-radius:8px;font-size:1
 button{padding:0 20px;background:#1363df;color:#fff;border:0;border-radius:8px;font-size:15px;cursor:pointer}
 #ctx{font-size:13px;color:#5b6b82;margin-bottom:6px}
 .pick{padding:4px 10px;margin:4px 4px 0 0;font-size:12px;background:#e3ecfb;color:#1363df;border:1px solid #b9cdf3}table{border-collapse:collapse;margin-top:8px;font-size:13px}th,td{border:1px solid #dde3ec;padding:3px 8px;text-align:left}th{background:#eef3fb}</style></head><body><header>⚓ Navig8 Document Finder</header><div id="wrap">
-<div id="ctx">Try: “crew list for Gulf Star” · “what about vessel V0010” · “how do I raise a PO” · “which vessels loaded at Fujairah”</div>
+<div id="ctx">Try: “crew list for Gulf Star” · “port restrictions at Rotterdam” · “port call checklist for Gulf Star at Singapore” · “how do I raise a PO” · “which vessels loaded at Fujairah”</div>
 <div id="log"></div>
 <form id="f"><input id="q" placeholder="Ask for a document, e.g. crew list for Gulf Star…" autofocus><button>Find</button></form></div>
 <script>
@@ -31,10 +31,11 @@ async function send(m){add('u',esc(m));const w=add('a','<i>Searching…</i>');
  let h='<div style="white-space:pre-line">'+esc(r.answer)+'</div>';
  if(r.latency_s!==undefined)h+='<small style="color:#5b6b82">'+(r.routed==='links'?'pattern index':'Genie')+' · '+esc(r.latency_s)+'s</small>';
  r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— '+'needs input'+'</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'')+(x.note?'<small class="warn">'+esc(x.note)+'</small>':'')+(x.confidence!=null?'<small>match score '+esc(x.confidence)+'</small>':'');
-  x.parameters.forEach(p=>{if(p.value)h+='<small>'+esc(p.name)+' = <b>'+esc(p.value)+'</b>'+(p.label?' ('+esc(p.label)+')':'')+' · '+(SRC[p.source]||'')+(p.verified===false?' · <span class="warn">not in master data</span>':'')+'</small>';
-   (p.candidates||[]).forEach(c=>{h+='<button class="pick" onclick="send(\'use '+(p.name==='vesselId'?'vessel ':p.name+' ')+esc(c.value)+'\')">'+esc(c.label||c.value)+'</button> '})});
+  x.parameters.forEach(p=>{h+=p.value
+    ?'<small>'+esc(p.name)+' = <b>'+esc(p.value)+'</b>'+(p.label?' ('+esc(p.label)+')':'')+' · '+(SRC[p.source]||'')+(p.verified===false?' · <span class="warn">not in master data</span>':'')+'</small>'
+    :'<small class="warn">'+esc(p.name)+' — '+esc(p.missing||'needed')+'</small>'});
   h+='</div>'});
- if(r.data&&r.data.columns.length){h+='<table><tr>'+r.data.columns.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr>'+r.data.rows.map(x=>'<tr>'+x.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</table><small>Answered by Genie over vessels & voyages</small>'}
+ if(r.data&&r.data.columns.length){h+='<table><tr>'+r.data.columns.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr>'+r.data.rows.map(x=>'<tr>'+x.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</table><small>Answered by Genie over vessels, voyages &amp; ports</small>'}
  w.innerHTML=h}
 f.onsubmit=e=>{e.preventDefault();const m=q.value.trim();if(!m)return;q.value='';send(m)}
 </script></body></html>

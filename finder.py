@@ -7,6 +7,9 @@ Every turn:
 
 No LLM and no embeddings on the fast path. URLs are built in SQL from navigation_links.url plus
 its `parameters` column, never written by a model.
+
+Nothing here knows what a vessel or a port is. Parameters are whatever param_config declares;
+this layer just carries a name->value map in and out.
 """
 import os, re, time, json
 from databricks.sdk import WorkspaceClient
@@ -31,9 +34,10 @@ AGG = re.compile(r"\b(how many|how much|count|number of|list all|all the|which \
                  r"are there|do we have|how long)\b", re.I)
 
 COLS = ("link_id", "title", "description", "category", "url", "status", "confidence",
-        "vessel_id", "vessel_name", "voyage_id_used", "note")
+        "resolved_params", "resolved_labels", "missing_params", "note")
 SEL = ("SELECT link_id, title, description, category, url, status, confidence, "
-       "vessel_id, vessel_name, voyage_id_used, note FROM")
+       "resolved_params, resolved_labels, missing_params, note FROM")
+JSON_COLS = {"resolved_params": dict, "resolved_labels": dict, "missing_params": list}
 
 
 def sql(stmt, params=None):
@@ -50,21 +54,35 @@ def sql(stmt, params=None):
 
 
 def _rows(rows):
-    return [dict(zip(COLS, r), **{"confidence": float(r[6]) if r[6] is not None else 0.0}) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(zip(COLS, r))
+        d["confidence"] = float(d["confidence"]) if d["confidence"] is not None else 0.0
+        for col, kind in JSON_COLS.items():
+            v = d.get(col)
+            d[col] = (json.loads(v) if isinstance(v, str) and v else v) or kind()
+        out.append(d)
+    return out
+
+
+def _ctx_map(context):
+    """A SQL MAP literal of the parameters established so far - any names, no fixed schema."""
+    items = [(k, v) for k, v in (context or {}).items() if v]
+    if not items:
+        return "NULL"
+    return "map(" + ",".join(json.dumps(x) for kv in items for x in kv) + ")"
 
 
 # ---------------------------------------------------------------- fast path
-def match_links(message, ctx_vessel=None):
+def match_links(message, context=None):
     """Pattern match -> entity resolution -> URL build, in one SQL call."""
-    cv = "NULL" if not ctx_vessel else json.dumps(ctx_vessel)
-    return _rows(sql(f"{SEL} {FN}({json.dumps(message)}, {cv})"))
+    return _rows(sql(f"{SEL} {FN}({json.dumps(message)}, {_ctx_map(context)})"))
 
 
-def carry_links(link_ids, message, ctx_vessel=None):
-    """Follow-up: re-point the previous turn's links at a newly named vessel/voyage."""
+def carry_links(link_ids, message, context=None):
+    """Follow-up: re-point the previous turn's links at whatever parameter the message moved."""
     arr = "array(" + ",".join(json.dumps(i) for i in link_ids) + ")"
-    cv = "NULL" if not ctx_vessel else json.dumps(ctx_vessel)
-    return _rows(sql(f"{SEL} {FN_CARRY}({arr}, {json.dumps(message)}, {cv})"))
+    return _rows(sql(f"{SEL} {FN_CARRY}({arr}, {json.dumps(message)}, {_ctx_map(context)})"))
 
 
 def route(message, hits):
@@ -108,16 +126,15 @@ def genie_turn(message, conversation_id=None):
 def _render(hits, context, conversation_id, t0, carried):
     results, ctx = [], {}
     for h in hits:
-        params = []
-        if h["vessel_id"]:
-            params.append(dict(name="vesselId", value=h["vessel_id"], label=h["vessel_name"], source="index",
-                               verified="not in master data" not in (h["note"] or "")))
-            ctx["vesselId"] = h["vessel_id"]
-        if h["voyage_id_used"]:
-            params.append(dict(name="voyageId", value=h["voyage_id_used"], source="index", verified=True))
-            ctx["voyageId"] = h["voyage_id_used"]
-        if h["status"].startswith("needs_input"):
-            params.append(dict(name="vesselId", missing=h["status"].replace("needs_input: ", "")))
+        params, note = [], h["note"] or ""
+        for name, value in h["resolved_params"].items():
+            label = h["resolved_labels"].get(name)
+            params.append(dict(name=name, value=value, label=label if label != value else None,
+                               source="index", verified=f"{name} {value} is not in master data" not in note))
+            ctx[name] = value
+        prompt = h["status"].replace("needs_input: ", "") if h["status"].startswith("needs_input") else None
+        for i, name in enumerate(h["missing_params"]):
+            params.append(dict(name=name, missing=prompt if i == 0 else "needed"))
         results.append(dict(link_id=h["link_id"], title=h["title"], description=h["description"],
                             category=h["category"], url=h["url"], note=h["note"] or None,
                             status="ready" if h["status"] == "ready" else "needs_input",
@@ -141,12 +158,12 @@ def handle(message, conversation_id=None, context=None, last_links=None):
     context, last_links = dict(context or {}), last_links or []
     t0 = time.time()
     agg = bool(AGG.search(message or ""))
-    hits = [] if agg else match_links(message, context.get("vesselId"))
+    hits = [] if agg else match_links(message, context)
 
-    # topic unchanged, only the vessel/voyage moved ("what about vessel V0010")
+    # topic unchanged, one parameter moved ("what about vessel V0010", "and at Houston")
     if not agg and not (hits and hits[0]["confidence"] >= CONF_MIN) and last_links:
-        alt = carry_links(last_links, message, context.get("vesselId"))
-        if alt and alt[0]["vessel_id"] and alt[0]["vessel_id"] != context.get("vesselId"):
+        alt = carry_links(last_links, message, context)
+        if alt and any(v != context.get(k) for k, v in alt[0]["resolved_params"].items()):
             return _render(alt, context, conversation_id, t0, carried=True)
 
     if route(message, hits) == "links":
