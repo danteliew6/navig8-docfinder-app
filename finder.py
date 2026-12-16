@@ -358,7 +358,7 @@ def genie_find(message, conversation_id=None):
 def handle(message, history=None, context=None, pending=None, choices=None, last_links=None, conversation_id=None, mode=None):
     m = mode or MODE
     if m == "fast":
-        return handle_v3(message, conversation_id, context)
+        return handle_v3(message, conversation_id, context, last_links)
     if m == "genie":
         try: return genie_find(message, conversation_id)
         except Exception as e:
@@ -382,17 +382,24 @@ AGG = re.compile(r"\b(how many|how much|count|number of|list all|all the|which \
                  r"are there|do we have|how long)\b", re.I)
 
 
-def match_links(message):
+COLS = ("link_id", "title", "description", "category", "url", "status", "confidence", "vessel_id",
+        "vessel_name", "voyage_id_used", "note")
+SEL = "SELECT link_id, title, description, category, url, status, confidence, vessel_id, vessel_name, voyage_id_used, note FROM"
+
+
+def match_links(message, ctx_vessel=None):
     """Deterministic retrieval + parameter resolution + URL build. No LLM, no embeddings."""
-    rows = sql(f"SELECT link_id, title, description, category, url, status, confidence, vessel_id, vessel_name, "
-               f"voyage_id_used, note FROM {FN}({json.dumps(message)})")
-    cols = ("link_id", "title", "description", "category", "url", "status", "confidence", "vessel_id",
-            "vessel_name", "voyage_id_used", "note")
-    out = []
-    for r in rows:
-        d = dict(zip(cols, r)); d["confidence"] = float(d["confidence"] or 0)
-        out.append(d)
-    return out
+    cv = "NULL" if not ctx_vessel else json.dumps(ctx_vessel)
+    rows = sql(f"{SEL} {FN}({json.dumps(message)}, {cv})")
+    return [dict(zip(COLS, r), **{"confidence": float(r[6] or 0)}) for r in rows]
+
+
+def carry_links(link_ids, message, ctx_vessel=None):
+    """Follow-up path: re-point the previous turn's links at a newly named vessel/voyage."""
+    arr = "array(" + ",".join(json.dumps(i) for i in link_ids) + ")"
+    cv = "NULL" if not ctx_vessel else json.dumps(ctx_vessel)
+    rows = sql(f"{SEL} {SCHEMA}.build_links({arr}, {json.dumps(message)}, {cv})")
+    return [dict(zip(COLS, r), **{"confidence": float(r[6] or 0)}) for r in rows]
 
 
 def route(message, hits):
@@ -401,13 +408,19 @@ def route(message, hits):
     return "links" if hits and hits[0]["confidence"] >= CONF_MIN else "data"
 
 
-def handle_v3(message, conversation_id=None, context=None):
+def handle_v3(message, conversation_id=None, context=None, last_links=None):
     """Fast path first; escalate to Genie only when the index is unsure or the question is analytical."""
-    context = dict(context or {})
+    context, last_links = dict(context or {}), last_links or []
     t0 = time.time()
     agg = bool(AGG.search(message or ""))
-    hits = [] if agg else match_links(message)                 # skip the SQL call entirely for obvious aggregates
-    if route(message, hits) == "links":
+    hits = [] if agg else match_links(message, context.get("vesselId"))   # skip SQL entirely for obvious aggregates
+    carried = False
+    if not agg and not (hits and hits[0]["confidence"] >= CONF_MIN) and last_links:
+        # topic unchanged, only the vessel/voyage moved ("what about vessel V0010")
+        alt = carry_links(last_links, message, context.get("vesselId"))
+        if alt and alt[0]["vessel_id"] and alt[0]["vessel_id"] != context.get("vesselId"):
+            hits, carried = alt, True
+    if carried or route(message, hits) == "links":
         results, ctx = [], {}
         for h in hits:
             params = []
@@ -433,7 +446,7 @@ def handle_v3(message, conversation_id=None, context=None):
         if ready and ready[0].get("note"): parts.append(f"Note: {ready[0]['note']}")
         return dict(answer="\n".join(parts) or "Here are the closest links.", results=results, mode="fast",
                     context={**context, **ctx}, conversation_id=conversation_id, latency_s=round(time.time() - t0, 2),
-                    routed="links")
+                    routed="links", last_links=[r["link_id"] for r in results])
     # ---- escalate: data question, or wording the index did not recognise ----
     try:
         r = genie_find(message, conversation_id)
