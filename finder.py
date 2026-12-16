@@ -272,7 +272,7 @@ def answer_text(results):
 # Genie-native mode: ONE Genie conversation does intent, vessel/voyage lookup, search (find_links UC function) and data questions.
 # Conversation history lives in Genie (conversation_id). The app only renders results; URLs are accepted only from find_links output.
 # =====================================================================================
-MODE = os.environ.get("DOCFINDER_MODE", "genie")
+MODE = os.environ.get("DOCFINDER_MODE", "fast")
 GENIE_TURN_TIMEOUT = int(os.environ.get("DOCFINDER_GENIE_TURN_TIMEOUT_S", "120"))
 REL_WINDOW, MAX_LINKS = 0.06, 3
 
@@ -356,9 +356,93 @@ def genie_find(message, conversation_id=None):
 
 
 def handle(message, history=None, context=None, pending=None, choices=None, last_links=None, conversation_id=None, mode=None):
-    if (mode or MODE) == "genie":
+    m = mode or MODE
+    if m == "fast":
+        return handle_v3(message, conversation_id, context)
+    if m == "genie":
         try: return genie_find(message, conversation_id)
         except Exception as e:
             print("genie mode failed, falling back:", repr(e)[:300])
             r = find(message, history, context, pending, choices, last_links); r["mode"] = "pipeline-fallback"; r["conversation_id"] = None; return r
     r = find(message, history, context, pending, choices, last_links); r["mode"] = "pipeline"; r["conversation_id"] = conversation_id; return r
+
+
+# =====================================================================================
+# v3 — INVERTED ARCHITECTURE: the app routes, Genie escalates.
+# Fast path = one deterministic SQL call (pattern index + entity dictionary), ~1.2s.
+# Genie is reserved for data questions and phrasings the index does not recognise.
+# =====================================================================================
+FN = os.environ.get("DOCFINDER_FN", f"{SCHEMA}.find_links_v2")
+CONF_MIN = float(os.environ.get("DOCFINDER_CONF_MIN", "10"))
+
+# Aggregate/analytical phrasing -> always a data question, whatever the link score says.
+AGG = re.compile(r"\b(how many|how much|count|number of|list all|all the|which \w+s|what other|other \w+s\b|"
+                 r"average|avg|total|sum of|highest|lowest|largest|smallest|most|least|top \d|bottom \d|"
+                 r"compare|breakdown|trend over|per (month|year|vessel|fleet)|group(ed)? by|sorted by|"
+                 r"are there|do we have|how long)\b", re.I)
+
+
+def match_links(message):
+    """Deterministic retrieval + parameter resolution + URL build. No LLM, no embeddings."""
+    rows = sql(f"SELECT link_id, title, description, category, url, status, confidence, vessel_id, vessel_name, "
+               f"voyage_id_used, note FROM {FN}({json.dumps(message)})")
+    cols = ("link_id", "title", "description", "category", "url", "status", "confidence", "vessel_id",
+            "vessel_name", "voyage_id_used", "note")
+    out = []
+    for r in rows:
+        d = dict(zip(cols, r)); d["confidence"] = float(d["confidence"] or 0)
+        out.append(d)
+    return out
+
+
+def route(message, hits):
+    """-> 'links' | 'data'. Deterministic and offline-testable."""
+    if AGG.search(message or ""): return "data"
+    return "links" if hits and hits[0]["confidence"] >= CONF_MIN else "data"
+
+
+def handle_v3(message, conversation_id=None, context=None):
+    """Fast path first; escalate to Genie only when the index is unsure or the question is analytical."""
+    context = dict(context or {})
+    t0 = time.time()
+    agg = bool(AGG.search(message or ""))
+    hits = [] if agg else match_links(message)                 # skip the SQL call entirely for obvious aggregates
+    if route(message, hits) == "links":
+        results, ctx = [], {}
+        for h in hits:
+            params = []
+            if h["vessel_id"]:
+                params.append(dict(name="vesselId", value=h["vessel_id"], label=h["vessel_name"], source="index",
+                                   verified="not in master data" not in (h["note"] or "")))
+                ctx["vesselId"] = h["vessel_id"]
+            if h["voyage_id_used"]:
+                params.append(dict(name="voyageId", value=h["voyage_id_used"], source="index", verified=True))
+                ctx["voyageId"] = h["voyage_id_used"]
+            if h["status"].startswith("needs_input"):
+                params.append(dict(name="vesselId", missing=h["status"].replace("needs_input: ", "")))
+            results.append(dict(link_id=h["link_id"], title=h["title"], description=h["description"],
+                                category=h["category"], url=h["url"], note=h["note"] or None,
+                                status="ready" if h["status"] == "ready" else "needs_input",
+                                confidence=round(h["confidence"], 1), parameters=params))
+        ready = [r for r in results if r["status"] == "ready"]
+        parts = []
+        if ready: parts.append(f"Best match: {ready[0]['title']}." + (" Related links below." if len(ready) > 1 else ""))
+        for r in results:
+            if r["status"] == "needs_input":
+                parts.append(f"For \"{r['title']}\": {r['parameters'][-1].get('missing','more input needed')}."); break
+        if ready and ready[0].get("note"): parts.append(f"Note: {ready[0]['note']}")
+        return dict(answer="\n".join(parts) or "Here are the closest links.", results=results, mode="fast",
+                    context={**context, **ctx}, conversation_id=conversation_id, latency_s=round(time.time() - t0, 2),
+                    routed="links")
+    # ---- escalate: data question, or wording the index did not recognise ----
+    try:
+        r = genie_find(message, conversation_id)
+        r["mode"] = "genie"; r["routed"] = "data"; r["latency_s"] = round(time.time() - t0, 2)
+        r["context"] = {**context, **(r.get("context") or {})}
+        return r
+    except Exception as e:
+        print("genie escalation failed:", repr(e)[:200])
+        best = hits[0]["title"] if hits else None
+        return dict(answer=("I couldn't answer that one." + (f" Closest link: {best}." if best else "")),
+                    results=[], mode="escalation-failed", context=context, conversation_id=conversation_id,
+                    latency_s=round(time.time() - t0, 2), routed="data")
