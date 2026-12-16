@@ -18,19 +18,19 @@ button{padding:0 20px;background:#1363df;color:#fff;border:0;border-radius:8px;f
 .pick{padding:4px 10px;margin:4px 4px 0 0;font-size:12px;background:#e3ecfb;color:#1363df;border:1px solid #b9cdf3}table{border-collapse:collapse;margin-top:8px;font-size:13px}th,td{border:1px solid #dde3ec;padding:3px 8px;text-align:left}th{background:#eef3fb}</style></head><body><header>⚓ Navig8 Document Finder</header><div id="wrap">
 <div id="ctx">Try: “crew list for Gulf Star” · “what about vessel V0010” · “how do I raise a PO” · “which vessels loaded at Fujairah”</div>
 <div id="log"></div>
-<form id="f"><input id="q" placeholder="Ask for a document, e.g. crew list for IMO 9400123…" autofocus><button>Find</button></form></div>
+<form id="f"><input id="q" placeholder="Ask for a document, e.g. crew list for Gulf Star…" autofocus><button>Find</button></form></div>
 <script>
 let st={context:{},last_links:[],conversation_id:null};const log=document.getElementById('log');
 function add(c,h){const d=document.createElement('div');d.className='msg '+c;d.innerHTML=h;log.appendChild(d);d.scrollIntoView();return d}
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const SRC={user:'you gave',context:'from chat',lookup:'looked up',genie:'via Genie'};
+const SRC={index:'resolved from your words',context:'from earlier in the chat',genie:'via Genie'};
 async function send(m){add('u',esc(m));const w=add('a','<i>Searching…</i>');
  const r=await (await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,context:st.context,last_links:st.last_links,conversation_id:st.conversation_id})})).json();
  st.context=r.context||{};st.last_links=r.last_links||[];st.conversation_id=r.conversation_id||null;
  ctx.innerHTML=Object.keys(st.context).length?'Context: '+Object.entries(st.context).map(([k,v])=>'<span class="tag">'+esc(k)+'='+esc(v)+'</span>').join(' ')+' · <a href="#" onclick="st.context={};ctx.textContent=\'Context cleared\';return false">clear</a>':'';
  let h='<div style="white-space:pre-line">'+esc(r.answer)+'</div>';
  if(r.latency_s!==undefined)h+='<small style="color:#5b6b82">'+(r.routed==='links'?'pattern index':'Genie')+' · '+esc(r.latency_s)+'s</small>';
- r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— '+(x.status==='ambiguous'?'pick one':'needs input')+'</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'')+(x.note?'<small class="warn">'+esc(x.note)+'</small>':'')+(x.confidence!==undefined?'<small>match score '+esc(x.confidence)+'</small>':'');
+ r.results.forEach(x=>{h+='<div class="card">'+(x.url?'<a href="'+esc(x.url)+'" target="_blank">'+esc(x.title)+'</a>':'<b>'+esc(x.title)+'</b> <span class="warn">— '+'needs input'+'</span>')+'<span class="tag">'+esc(x.category)+'</span><small>'+esc(x.description)+'</small>'+(x.url?'<small>'+esc(x.url)+'</small>':'')+(x.note?'<small class="warn">'+esc(x.note)+'</small>':'')+(x.confidence!=null?'<small>match score '+esc(x.confidence)+'</small>':'');
   x.parameters.forEach(p=>{if(p.value)h+='<small>'+esc(p.name)+' = <b>'+esc(p.value)+'</b>'+(p.label?' ('+esc(p.label)+')':'')+' · '+(SRC[p.source]||'')+(p.verified===false?' · <span class="warn">not in master data</span>':'')+'</small>';
    (p.candidates||[]).forEach(c=>{h+='<button class="pick" onclick="send(\'use '+(p.name==='vesselId'?'vessel ':p.name+' ')+esc(c.value)+'\')">'+esc(c.label||c.value)+'</button> '})});
   h+='</div>'});
