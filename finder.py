@@ -65,24 +65,23 @@ def _rows(rows):
     return out
 
 
-def _ctx_map(context):
-    """A SQL MAP literal of the parameters established so far - any names, no fixed schema."""
-    items = [(k, v) for k, v in (context or {}).items() if v]
-    if not items:
-        return "NULL"
-    return "map(" + ",".join(json.dumps(x) for kv in items for x in kv) + ")"
+def _ctx_json(context):
+    """The parameters established so far, as a JSON object - any names, no fixed schema.
+    A JSON string rather than a SQL MAP because Genie cannot register a function with a MAP arg."""
+    items = {k: v for k, v in (context or {}).items() if v}
+    return json.dumps(json.dumps(items)) if items else "NULL"
 
 
 # ---------------------------------------------------------------- fast path
 def match_links(message, context=None):
     """Pattern match -> entity resolution -> URL build, in one SQL call."""
-    return _rows(sql(f"{SEL} {FN}({json.dumps(message)}, {_ctx_map(context)})"))
+    return _rows(sql(f"{SEL} {FN}({json.dumps(message)}, {_ctx_json(context)})"))
 
 
 def carry_links(link_ids, message, context=None):
     """Follow-up: re-point the previous turn's links at whatever parameter the message moved."""
     arr = "array(" + ",".join(json.dumps(i) for i in link_ids) + ")"
-    return _rows(sql(f"{SEL} {FN_CARRY}({arr}, {json.dumps(message)}, {_ctx_map(context)})"))
+    return _rows(sql(f"{SEL} {FN_CARRY}({arr}, {json.dumps(message)}, {_ctx_json(context)})"))
 
 
 def route(message, hits):
